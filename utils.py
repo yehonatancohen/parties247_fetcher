@@ -34,17 +34,24 @@ def slugify_party(name: str | None, date_str: str | None) -> str | None:
     base = slugify_value(name)
     if not base:
         return None
+    suffix = ""
     if date_str:
         try:
             dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
             month = dt.strftime("%B").lower()
             year = str(dt.year)
-            base = f"{base}-{month}-{year}"
+            has_day = bool(
+                re.search(rf"(?:^|-)(?:0?{dt.day})-(?:0?{dt.month}|{month})(?:-|$)", base)
+            )
+            suffix = f"-{month}-{year}" if has_day else f"-{dt.day:02d}-{month}-{year}"
         except Exception:
             pass
-    if len(base) > 80:
-        base = base[:80].rsplit("-", 1)[0]
-    return base or None
+    max_base_len = max(20, 80 - len(suffix))
+    if len(base) > max_base_len:
+        trimmed = base[:max_base_len].rsplit("-", 1)[0]
+        base = trimmed or base[:max_base_len]
+    full = f"{base}{suffix}"
+    return full or None
 
 
 def normalize_url(raw: str) -> str:

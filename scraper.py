@@ -750,44 +750,16 @@ class GoOutScraper:
             except Exception as exc:
                 logger.info(f"[{self.account.account_id}] activeEvents:true replay failed: {exc}")
 
-        # Paginate past the first 500-item page. The organizer panel's own API caps
-        # each response at `limit=500`, and its scroll-based UI only ever issues one
-        # page's worth of requests for this filtered view (confirmed 2026-08-07: DOM
-        # chip count stabilizes at ~499-500 even though the account has ~1500 events
-        # total). Events sitting past the first page in whatever order GoOut returns
-        # them — which skews toward far-future events, since near-term/active events
-        # sort first — were silently never scraped at all, regardless of the
-        # extraction-guard fix above. Walk skip=500,1000,... for both activeEvents
-        # modes until a page adds no new distinct events, capped to bound worst-case
-        # runtime.
+        # Read every page of both myEvents modes (see _walk_my_events_pages).
         for base_url, label in ((rewritten_my_events_url, "activeEvents:false"), (original_my_events_url, "activeEvents:true")):
             if not base_url:
                 continue
-            skip = 500
-            while skip <= 3000:
-                page_url = re.sub(r'([?&]skip=)\d+', rf'\g<1>{skip}', base_url)
-                if page_url == base_url:
-                    logger.info(f"[{self.account.account_id}] Pagination ({label}): no skip= param in URL, stopping")
-                    break  # no skip param to bump — bail rather than loop forever
-                try:
-                    resp = await self._context.request.get(page_url, headers=_extra_headers, timeout=20000)
-                    if not resp.ok:
-                        logger.info(f"[{self.account.account_id}] Pagination skip={skip} ({label}): HTTP {resp.status}")
-                        break
-                    page_data = await resp.json()
-                except Exception as exc:
-                    logger.info(f"[{self.account.account_id}] Pagination skip={skip} ({label}) fetch failed: {exc}")
-                    break
-                before_page = len(api_sales)
-                _walk_for_sales(page_data)
-                added = len(api_sales) - before_page
-                logger.info(
-                    f"[{self.account.account_id}] Pagination skip={skip} ({label}): "
-                    f"+{added} new events (total {len(api_sales)})"
-                )
-                if added == 0:
-                    break
-                skip += 500
+            before_pages = len(api_sales)
+            await self._walk_my_events_pages(base_url, _walk_for_sales, label)
+            logger.info(
+                f"[{self.account.account_id}] Pagination ({label}): "
+                f"+{len(api_sales) - before_pages} new events (total {len(api_sales)})"
+            )
 
         # Keep events from the last 30 days backwards AND all future events.
         # Lower bound drops stale completed events; no upper bound so upcoming
@@ -852,6 +824,60 @@ class GoOutScraper:
             return ""
         parts = [f"{c['name']}={c['value']}" for c in cookies if "go-out.co" in c.get("domain", "")]
         return "; ".join(parts)
+
+    @staticmethod
+    def _count_my_events(data, depth: int = 0) -> int:
+        """How many events (objects with an EventSerial) one myEvents page holds."""
+        if depth > 12:
+            return 0
+        if isinstance(data, dict):
+            own = 1 if data.get("EventSerial") is not None else 0
+            return own + sum(GoOutScraper._count_my_events(v, depth + 1)
+                             for v in data.values() if isinstance(v, (dict, list)))
+        if isinstance(data, list):
+            return sum(GoOutScraper._count_my_events(v, depth) for v in data)
+        return 0
+
+    async def _walk_my_events_pages(self, base_url: str, on_page, label: str, max_events: int = 5000) -> int:
+        """Read every page of a myEvents query and hand each page to on_page.
+
+        GoOut ignores our limit=500 and serves 50 events a page (seen 2026-12-16:
+        every page held exactly 50), so pages must step by what a page actually
+        holds. The old loop stepped by 500 and skipped events 50-499 of every
+        account: dozens of upcoming events (most of the Sylvester ones) were never
+        discovered and their sales never tracked. The API also answers 502 now and
+        then, so a page is retried before giving up. Returns the events seen."""
+        if not base_url or not re.search(r"[?&]skip=\d+", base_url):
+            logger.info(f"[{self.account.account_id}] Pagination ({label}): no skip= param in URL, skipping")
+            return 0
+        auth = await self._auth_header()
+        headers = {"Authorization": auth} if auth else {}
+        skip, seen = 0, 0
+        while skip < max_events:
+            page_url = re.sub(r"([?&]skip=)\d+", rf"\g<1>{skip}", base_url)
+            data = None
+            for attempt in range(4):
+                try:
+                    resp = await self._context.request.get(page_url, headers=headers, timeout=20000)
+                    if resp.ok:
+                        data = await resp.json()
+                        break
+                    status = resp.status
+                except Exception as exc:
+                    status = f"error {exc}"
+                await asyncio.sleep(2 + attempt * 3)
+            if data is None:
+                logger.warning(f"[{self.account.account_id}] Pagination skip={skip} ({label}): gave up ({status})")
+                break
+            count = self._count_my_events(data)
+            if count == 0:
+                break
+            on_page(data)
+            seen += count
+            skip += count
+            await asyncio.sleep(0.5)
+        logger.info(f"[{self.account.account_id}] Pagination ({label}): read {seen} events")
+        return seen
 
     async def _auth_header(self) -> str:
         """The endOne/* stats endpoints authenticate via a JWT in localStorage
@@ -1140,9 +1166,23 @@ class GoOutScraper:
                 new_url += ('&' if '?' in new_url else '?') + 'limit=500'
             if new_url != url:
                 logger.info(f"[{self.account.account_id}] Rewrote myEvents → {new_url}")
+            if "activeEvents" in new_url and discovery_urls.get("my_events") is None:
+                discovery_urls["my_events"] = new_url
             await route.continue_(url=new_url)
 
+        discovery_urls: dict = {"my_events": None}
         await self._page.route("**/myEvents**", route_my_events)
+
+        async def page_through_discovery():
+            # The panel's scroll only loads the first page (50 events); read the rest.
+            before = len(api_events_found)
+            try:
+                await self._walk_my_events_pages(discovery_urls["my_events"], _parse_events, "discovery")
+            except Exception as exc:
+                logger.warning(f"[{self.account.account_id}] Discovery pagination failed: {exc}")
+            if len(api_events_found) > before:
+                logger.info(f"[{self.account.account_id}] Discovery pagination added "
+                            f"{len(api_events_found) - before} event(s) beyond the first page")
 
         async def intercept_response(response):
             try:
@@ -1241,6 +1281,7 @@ class GoOutScraper:
                 stable_ticks += 1
                 if stable_ticks >= 5:
                     logger.info(f"[{self.account.account_id}] Stable at {current_count} events. Done.")
+                    await page_through_discovery()
                     # Also merge in events visible in the rendered panel's own
                     # __NEXT_DATA__ blob. The myEvents API only returns events
                     # the account itself created — events shared with/visible
@@ -1303,6 +1344,7 @@ class GoOutScraper:
                     logger.info(f"[{self.account.account_id}] Still waiting (0 found so far...)")
 
         if api_events_found:
+            await page_through_discovery()
             return api_events_found
 
         events = await self._extract_from_next_data()

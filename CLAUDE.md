@@ -221,6 +221,17 @@ this keyword logic — it's exclusively managed by `run_hot_now_update`'s full-r
   collected). Run with `.venv/bin/python -m pytest`. Pure modules only; nothing here needs
   env vars, GoOut, Mongo or Telegram.
 
+## Fixed 2026-12-17 — GoOut serves 50 events a page; most events were never seen
+
+`myEvents` ignores `limit=500` and returns 50 events a page. The sales pagination stepped
+`skip` by 500 (events 50-499 never read) and discovery read only the first page at all, so
+account2 discovered ~50 of its 309 active events: 34 Sylvester parties (Vini Vici, Cappella,
+Hilton, GLOWSTAGE...) were never listed and its Sylvester sales went untracked from 10.11.
+`_walk_my_events_pages` now steps by what a page actually holds and retries GoOut's
+occasional 502s; both discovery and sales use it. First run after the fix: 195 parties
+added, 70 merged as duplicates by the Listing Guard, /sylvester 15 -> 49. If a count ever
+looks capped at a round number again, check the page size first.
+
 ## Known sharp edges / candidates for the "improve scraping" effort
 
 Ranked roughly by how much they'd affect reliability or data accuracy:
